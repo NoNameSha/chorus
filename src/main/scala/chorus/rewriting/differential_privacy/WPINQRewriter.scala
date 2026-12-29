@@ -31,16 +31,62 @@ import chorus.rewriting.rules.Expr.{col, _}
 import chorus.rewriting.rules.Operations._
 import chorus.rewriting.rules._
 import chorus.rewriting.{DPRewriterConfig, DPUtil, Rewriter}
-import chorus.schema.Database
-import chorus.sql.relational_algebra.{RelUtils, Relation}
+import chorus.schema.{Database, Schema}
+import chorus.sql.relational_algebra.{RelOrExpr, RelUtils, Relation}
 import org.apache.calcite.rel.core._
+
+import scala.collection.JavaConverters._
 
 /**
   * Rewriter for WPINQ. Converts a SQL counting query into a query that returns a noisy count of weights.
   *
+  * The Laplace noise has scale [[sensitivity]] / epsilon, so epsilon covers the whole query, including every use of the
+  * same table. Two databases are neighbors if they differ in one row of one table that is not marked `isPublic`, and
+  * the row is replaced, so all table sizes stay the same. The same noise also covers adding or removing one row.
+  *
   * @see [[https://arxiv.org/abs/1203.3453 Calibrating Data to Sensitivity in Private Data Analysis]]
   */
 class WPINQRewriter(config: WPINQConfig) extends Rewriter(config) {
+  /** Bounds how far the weighted counts can move, summed over all histogram bins, when one row is replaced.
+    *
+    * The WPINQ join is stable: ||Join(A, B) - Join(A', B')|| <= ||A - A'|| + ||B - B'||. Adding or removing a row thus
+    * moves the weights by at most the row's initial weight for each scan of its table. A replacement does both, so the
+    * bound is twice the summed initial weights. Only one table changes, so different tables contribute their maximum.
+    *
+    * The factor of two is not needed if there is a single total and adding a row can never lower it: the removed and
+    * the added row then move the total in opposite directions.
+    *
+    * The bound holds for scans, projections, filters, equijoins and UNION ALL. It is never below 1.
+    */
+  def sensitivity(root: Relation): Double = {
+    val scans = root.collect { case Relation(t: TableScan) => t }.toList
+    val privateScans = scans.filterNot { t =>
+      Schema.getTableProperties(config.database, RelUtils.getQualifiedTableName(t)).get("isPublic").exists(_.toBoolean)
+    }
+    val weightPerTable = privateScans.groupBy(RelUtils.getQualifiedTableName).values.map { _.map(config.initialWeights).sum }
+
+    val replacementFactor = if (isSingleTotal(root) && !changesJoinOutput(root)) 1.0 else 2.0
+    math.max(1.0, replacementFactor * weightPerTable.foldLeft(0.0)(math.max))
+  }
+
+  /** True if no aggregation has grouped columns. */
+  private def isSingleTotal(root: Relation): Boolean =
+    root.collect { case Relation(a: Aggregate) => a }.forall(_.getGroupCount == 0)
+
+  /** True if any operator other than a projection or the final count is applied to the output of a join. A new row
+    * raises the join's total weight but lowers the weight of existing rows with the same key. If, for example, a filter
+    * then drops the new row, the total falls.
+    */
+  private def changesJoinOutput(root: Relation): Boolean = {
+    def readsJoin(node: RelOrExpr) = node.exists { case Relation(_: Join) => true; case _ => false }
+
+    root.exists {
+      case Relation(_: Project | _: Aggregate) => false
+      case Relation(node) => node.getInputs.asScala.exists(input => readsJoin(Relation(input)))
+      case _ => false
+    }
+  }
+
   def rewrite(root: Relation): Relation = {
     // Reject unsupported queries
     val histogramResults = new HistogramAnalysis().runAll(root, config.database)
@@ -55,6 +101,8 @@ class WPINQRewriter(config: WPINQConfig) extends Rewriter(config) {
     val joinNodes = root.collect{ case Relation(j: Join) => j }
     if (joinNodes.exists{ join => RelUtils.extractEquiJoinColumns(join, join.getCondition).isEmpty })
       throw new UnsupportedQueryException("This rewriter only works on queries with equijoins")
+
+    val laplaceNoiseScale = sensitivity(root) / config.epsilon
 
     root.rewriteRecursive(UnitDomain) { (node, orig, _) =>
       node match {
@@ -93,7 +141,7 @@ class WPINQRewriter(config: WPINQConfig) extends Rewriter(config) {
 
           // Add noise to weights
           val result = withFilledBins
-            .project(*, col("_weight_sum") + (1.0 / config.epsilon) * DPUtil.LaplaceSample AS origColName)
+            .project(*, col("_weight_sum") + laplaceNoiseScale * DPUtil.LaplaceSample AS origColName)
             .remove(col("_weight_sum"))
 
           (result, ())

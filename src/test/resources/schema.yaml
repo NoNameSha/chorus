@@ -41,6 +41,20 @@ databases:
       maxFreq: 250
     - name: "product_id"
       maxFreq: 2000
+  - table: "employees"
+    columns:
+    - name: "id"
+      maxFreq: 1
+    - name: "manager_id"
+      maxFreq: 100
+    - name: "department"
+      canRelease: true
+      domainSet: "departments.department_id"
+  - table: "departments"
+    isPublic: true
+    columns:
+    - name: "department_id"
+      maxFreq: 1
 
 - database: "test2"
   dialect: "hive"

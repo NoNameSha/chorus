@@ -27,6 +27,7 @@ import chorus.rewriting.differential_privacy.{WPINQConfig, WPINQRewriter}
 import chorus.schema.Schema
 import chorus.sql.QueryParser
 import junit.framework.TestCase
+import org.apache.calcite.rel.core.TableScan
 
 class WPINQRewriterTest extends TestCase {
   val database = Schema.getDatabase("test")
@@ -84,6 +85,7 @@ class WPINQRewriterTest extends TestCase {
       WHERE orders.product_id = 1
     """
 
+    // sensitivity is 2 since the filter applies to the output of the join
     checkResult(query, 0.1, """
       |WITH _A AS (
       |  SELECT customer_id, product_id, 1.0 _A_w
@@ -92,7 +94,7 @@ class WPINQRewriterTest extends TestCase {
       |  SELECT customer_id, 1.0 _B_w
       |  FROM public.recommendations
       |)
-      |SELECT SUM(_weight) + 10.0 * (CASE WHEN RAND() - 0.5 < 0 THEN -1.0 ELSE 1.0 END * LN(1 - 2 * ABS(RAND() - 0.5)))
+      |SELECT SUM(_weight) + 20.0 * (CASE WHEN RAND() - 0.5 < 0 THEN -1.0 ELSE 1.0 END * LN(1 - 2 * ABS(RAND() - 0.5)))
       |FROM (SELECT _A.customer_id, _A.product_id, _B.customer_id customer_id0, t.customer_id customer_id1, t0.customer_id customer_id2, _A._A_w * _B._B_w / (t._A_s + t0._B_s) _weight
       |FROM _A
       |INNER JOIN _B ON _A.customer_id = _B.customer_id
@@ -114,6 +116,8 @@ class WPINQRewriterTest extends TestCase {
       GROUP BY 1
     """
 
+    // sensitivity is 2 since a replaced record may move from one bin to another
+
     // Result without filling histogram bins
     checkResult(query, 0.1, """
       |WITH _A AS (
@@ -123,7 +127,7 @@ class WPINQRewriterTest extends TestCase {
       |  SELECT product_id, 1.0 _B_w
       |  FROM public.recommendations
       |)
-      |SELECT product_id, SUM(_weight) + 10.0 * (CASE WHEN RAND() - 0.5 < 0 THEN -1.0 ELSE 1.0 END * LN(1 - 2 * ABS(RAND() - 0.5)))
+      |SELECT product_id, SUM(_weight) + 20.0 * (CASE WHEN RAND() - 0.5 < 0 THEN -1.0 ELSE 1.0 END * LN(1 - 2 * ABS(RAND() - 0.5)))
       |FROM (SELECT _A.product_id, _B.product_id product_id0, t.product_id product_id1, t0.product_id product_id2, _A._A_w * _B._B_w / (t._A_s + t0._B_s) _weight
       |FROM _A
       |INNER JOIN _B ON _A.product_id = _B.product_id
@@ -160,12 +164,60 @@ class WPINQRewriterTest extends TestCase {
       |  WHERE t1.product_id = 1
       |  GROUP BY product_id
       |)
-      |SELECT t0._domain product_id, CASE WHEN product_id IS NULL THEN 0 ELSE _weight_sum END + 10.0 * (CASE WHEN RAND() - 0.5 < 0 THEN -1.0 ELSE 1.0 END * LN(1 - 2 * ABS(RAND() - 0.5)))
+      |SELECT t0._domain product_id, CASE WHEN product_id IS NULL THEN 0 ELSE _weight_sum END + 20.0 * (CASE WHEN RAND() - 0.5 < 0 THEN -1.0 ELSE 1.0 END * LN(1 - 2 * ABS(RAND() - 0.5)))
       |FROM (SELECT product_id, _weight_sum
       |FROM _orig) t
       |RIGHT JOIN (SELECT product_id _domain
       |FROM public.products) t0 ON product_id = t0._domain""",
       true
     )
+  }
+
+  def testNoiseScale() = {
+    def checkScale(query: String, expected: Double, config: WPINQConfig = new WPINQConfig(0.5, database, false)) = {
+      val sql = new WPINQRewriter(config).run(query).toSql()
+      val scales = """([0-9.E-]+) \* \(CASE WHEN RAND\(\)""".r.findAllMatchIn(sql).map(_.group(1).toDouble).toList
+      TestCase.assertFalse(query, scales.isEmpty)
+      scales.foreach { TestCase.assertEquals(query, expected / 0.5, _, 1e-9) }
+    }
+
+    // One use of the table
+    checkScale("SELECT COUNT(*) FROM employees WHERE department = 1", 1)
+    checkScale("SELECT department, COUNT(*) FROM employees GROUP BY department", 2)
+
+    // Two uses of the same table
+    val selfJoin = "employees a JOIN employees b ON a.manager_id = b.id"
+    checkScale(s"SELECT COUNT(*) FROM $selfJoin", 2)
+    checkScale("SELECT COUNT(*) FROM employees a JOIN public.EMPLOYEES b ON a.manager_id = b.id", 2)
+    checkScale(s"SELECT COUNT(*) FROM $selfJoin WHERE b.department = 1", 4)
+    checkScale(s"SELECT a.department, COUNT(*) FROM $selfJoin GROUP BY a.department", 4)
+    checkScale(
+      """WITH t AS (SELECT id, manager_id FROM employees WHERE department = 1)
+         SELECT COUNT(*) FROM t a JOIN t b ON a.manager_id = b.id""", 2)
+    checkScale("SELECT COUNT(*) FROM (SELECT id FROM employees UNION ALL SELECT manager_id FROM employees) t", 2)
+
+    // Both counts are released, so they share the budget
+    checkScale("SELECT COUNT(*) FROM employees UNION ALL SELECT COUNT(*) FROM employees WHERE department = 1", 2)
+
+    // Three uses, where the output of the first join is an input of the second
+    checkScale(
+      s"""SELECT COUNT(*) FROM (SELECT b.manager_id AS boss FROM $selfJoin) t
+          JOIN employees c ON t.boss = c.id""", 6)
+
+    // Only one of several tables changes
+    checkScale("SELECT COUNT(*) FROM orders JOIN recommendations ON orders.customer_id = recommendations.customer_id", 1)
+    checkScale(
+      s"""SELECT COUNT(*) FROM (SELECT a.id FROM $selfJoin) t
+          JOIN orders ON t.id = orders.customer_id""", 4)
+
+    // Records of public tables do not change
+    checkScale("SELECT COUNT(*) FROM employees JOIN departments ON employees.department = departments.department_id", 1)
+    checkScale("SELECT COUNT(*) FROM departments a JOIN departments b ON a.department_id = b.department_id", 1)
+
+    // Initial weights scale the contribution of each use
+    val tripleWeight = new WPINQConfig(0.5, database, false) {
+      override def initialWeights(table: TableScan): Double = 3.0
+    }
+    checkScale(s"SELECT COUNT(*) FROM $selfJoin", 6, tripleWeight)
   }
 }
